@@ -9,6 +9,7 @@ Architecture (spirit of skills):
                          LLM reads instructions, then calls execute_command.
 """
 
+import base64
 import json
 import os
 import subprocess
@@ -25,6 +26,24 @@ load_dotenv(Path(__file__).parent / ".env")
 SKILLS_DIR = Path(__file__).parent / "skills"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 MODEL = os.environ.get("MODEL", "qwen3")
+
+# MCP servers — confluence uses Streamable HTTP transport with Basic Auth
+_confluence_email = os.environ.get("CONFLUENCE_EMAIL", "")
+_confluence_token = os.environ.get("CONFLUENCE_API_TOKEN", "")
+_confluence_basic = (
+    base64.b64encode(f"{_confluence_email}:{_confluence_token}".encode()).decode()
+    if _confluence_email and _confluence_token else ""
+)
+
+ATLASSIAN_CLOUD_ID = "cscorp.atlassian.net"
+
+MCP_SERVER_CONFIGS = {
+    "confluence": {
+        "transport": "http",
+        "url": "https://mcp.atlassian.com/v1/mcp",
+        "headers": {"Authorization": f"Basic {_confluence_basic}"},
+    },
+}
 
 
 # ── Phase 1: Skill Discovery ─────────────────────────────────────────────────
@@ -60,10 +79,117 @@ def discover_skills(skills_dir: Path) -> dict:
     return skills
 
 
+# ── MCP Client (Streamable HTTP) ──────────────────────────────────────────────
+class MCPHttpClient:
+    """MCP client — Streamable HTTP transport (JSON-RPC over HTTP POST)."""
+
+    def __init__(self, name: str, url: str, headers: dict[str, str] | None = None):
+        self.name = name
+        self.url = url
+        self._headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if headers:
+            self._headers.update(headers)
+        self._req_id = 0
+        self._session_id: str | None = None
+        self.tools: list[dict] = []
+        self._http = httpx.Client(timeout=60.0, http2=True)
+
+    def _send(self, method: str, params: dict = None) -> dict | None:
+        """Send a JSON-RPC request over HTTP and return the parsed response."""
+        self._req_id += 1
+        request = {"jsonrpc": "2.0", "id": self._req_id, "method": method}
+        if params:
+            request["params"] = params
+
+        headers = dict(self._headers)
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+
+        resp = self._http.post(self.url, json=request, headers=headers)
+        resp.raise_for_status()
+
+        # Track session
+        if "mcp-session-id" in resp.headers:
+            self._session_id = resp.headers["mcp-session-id"]
+        print(f"    [debug] {method} — status={resp.status_code} session={self._session_id} content-type={resp.headers.get('content-type', '')}")
+        print(f"    [debug] raw body (first 500): {resp.text[:500]}")
+
+        content_type = resp.headers.get("content-type", "")
+        if "text/event-stream" in content_type:
+            return self._parse_sse(resp.text, self._req_id)
+        return resp.json()
+
+    def _notify(self, method: str):
+        msg = {"jsonrpc": "2.0", "method": method}
+        headers = dict(self._headers)
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        self._http.post(self.url, json=msg, headers=headers)
+
+    @staticmethod
+    def _parse_sse(text: str, req_id: int) -> dict | None:
+        """Extract the JSON-RPC response from an SSE stream."""
+        for line in text.splitlines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data:
+                continue
+            try:
+                msg = json.loads(data)
+                if msg.get("id") == req_id:
+                    return msg
+            except json.JSONDecodeError:
+                continue
+        return None
+
+    def initialize(self):
+        init_resp = self._send("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "cscai-agent", "version": "1.0"},
+        })
+        print(f"    [debug] initialize response: {json.dumps(init_resp, indent=2)[:500]}")
+        self._notify("notifications/initialized")
+        resp = self._send("tools/list")
+        print(f"    [debug] tools/list response: {json.dumps(resp, indent=2)[:500]}")
+        if resp and "result" in resp:
+            self.tools = resp["result"].get("tools", [])
+
+    def call_tool(self, tool_name: str, arguments: dict) -> str:
+        resp = self._send("tools/call", {"name": tool_name, "arguments": arguments})
+        if not resp:
+            return "Error: no response from MCP server."
+        if "error" in resp:
+            return f"Error: {resp['error'].get('message', 'unknown')}"
+        content = resp.get("result", {}).get("content", [])
+        return "\n".join(c.get("text", "") for c in content)
+
+    def shutdown(self):
+        self._http.close()
+
+
+def start_mcp_servers() -> dict[str, MCPHttpClient]:
+    """Start all configured MCP servers and discover their tools."""
+    clients: dict[str, MCPHttpClient] = {}
+    for name, config in MCP_SERVER_CONFIGS.items():
+        try:
+            client = MCPHttpClient(name, config["url"], headers=config.get("headers"))
+            client.initialize()
+            clients[name] = client
+            print(f"  ✓ MCP server '{name}': {len(client.tools)} tool(s)")
+        except Exception as e:
+            print(f"  ✗ MCP server '{name}' failed: {e}")
+    return clients
+
+
 # ── Tool Definitions (Ollama native format) ───────────────────────────────────
-def build_tools(skills: dict) -> list:
+def build_tools(skills: dict, mcp_clients: dict[str, MCPHttpClient]) -> list:
     skill_names = list(skills.keys())
-    return [
+    tools = [
         {
             "type": "function",
             "function": {
@@ -108,9 +234,35 @@ def build_tools(skills: dict) -> list:
         },
     ]
 
+    # Add MCP tools (converted from MCP inputSchema → Ollama function format)
+    for client in mcp_clients.values():
+        for mcp_tool in client.tools:
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": mcp_tool["name"],
+                    "description": mcp_tool.get("description", ""),
+                    "parameters": mcp_tool.get("inputSchema", {"type": "object", "properties": {}}),
+                },
+            })
+
+    return tools
+
 
 # ── Tool Execution ────────────────────────────────────────────────────────────
+# Collect all MCP tool names → client mapping at runtime
+_mcp_tool_map: dict[str, MCPHttpClient] = {}
+
+
+def register_mcp_tools(clients: dict[str, MCPHttpClient]):
+    """Build a flat lookup: tool_name → MCPClient."""
+    for client in clients.values():
+        for tool in client.tools:
+            _mcp_tool_map[tool["name"]] = client
+
+
 def execute_tool(name: str, arguments: dict, skills: dict) -> str:
+    # Skill tools
     if name == "read_skill":
         skill_name = arguments.get("skill_name", "")
         if skill_name not in skills:
@@ -137,6 +289,14 @@ def execute_tool(name: str, arguments: dict, skills: dict) -> str:
         except subprocess.TimeoutExpired:
             return "Error: command timed out (30s)."
 
+    # MCP tools — forward to the right MCP server
+    if name in _mcp_tool_map:
+        # Auto-inject Atlassian cloudId
+        if "cloudId" in arguments:
+            arguments["cloudId"] = ATLASSIAN_CLOUD_ID
+        print(f"  🌐 MCP → {name}")
+        return _mcp_tool_map[name].call_tool(name, arguments)
+
     return f"Error: unknown tool '{name}'"
 
 
@@ -156,7 +316,10 @@ def build_system_prompt(skills: dict) -> str:
 3. Use execute_command to run any scripts the skill requires.
 4. Return the result to the user.
 
-IMPORTANT: Never guess how a skill works. Always read_skill first."""
+IMPORTANT: Never guess how a skill works. Always read_skill first.
+
+## Atlassian MCP Tools
+For any Atlassian tool requiring a cloudId, use: cscorp.atlassian.net"""
 
 
 # ── Ollama Native Chat ────────────────────────────────────────────────────────
@@ -178,8 +341,8 @@ def ollama_chat(messages: list, tools: list) -> dict:
 
 
 # ── Agent Loop (single turn, stateless) ───────────────────────────────────────
-def agent_turn(user_input: str, skills: dict):
-    tools = build_tools(skills)
+def agent_turn(user_input: str, skills: dict, mcp_clients: dict[str, MCPHttpClient]):
+    tools = build_tools(skills, mcp_clients)
     messages = [
         {"role": "system", "content": build_system_prompt(skills)},
         {"role": "user", "content": user_input},
@@ -215,29 +378,37 @@ def agent_turn(user_input: str, skills: dict):
 
 # ── CLI REPL ──────────────────────────────────────────────────────────────────
 def main():
+    # Phase 1a: Discover skills
     skills = discover_skills(SKILLS_DIR)
-    if not skills:
-        print(f"No skills found in {SKILLS_DIR}.")
-        print("Each skill needs: skills/<name>/SKILL.md with YAML frontmatter.")
-        sys.exit(1)
-
     print(f"✓ Discovered {len(skills)} skill(s): {', '.join(skills.keys())}")
+
+    # Phase 1b: Start MCP servers and discover their tools
+    print("Starting MCP servers...")
+    mcp_clients = start_mcp_servers()
+    register_mcp_tools(mcp_clients)
+
+    total_mcp_tools = sum(len(c.tools) for c in mcp_clients.values())
     print(f"  Model: {MODEL} via {OLLAMA_URL}")
+    print(f"  {len(skills)} skill(s) + {total_mcp_tools} MCP tool(s) ready.")
     print("  Type 'quit' to exit.\n")
 
-    while True:
-        try:
-            user_input = input("You: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if user_input.lower() in ("quit", "exit", "q"):
-            break
-        if not user_input:
-            continue
+    try:
+        while True:
+            try:
+                user_input = input("You: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if user_input.lower() in ("quit", "exit", "q"):
+                break
+            if not user_input:
+                continue
 
-        answer = agent_turn(user_input, skills)
-        print(f"\nAssistant: {answer}\n")
+            answer = agent_turn(user_input, skills, mcp_clients)
+            print(f"\nAssistant: {answer}\n")
+    finally:
+        for c in mcp_clients.values():
+            c.shutdown()
 
 
 if __name__ == "__main__":
