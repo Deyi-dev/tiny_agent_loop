@@ -14,57 +14,76 @@ import logging
 
 from config import ENABLE_MCP, MODEL, OLLAMA_URL, SKILLS_DIR
 from llm import ollama_chat
-from mcp_client import MCPHttpClient, start_mcp_servers
+from mcp_client import MCPHttpClient, build_mcp_tool_map, start_mcp_servers
 from skills import build_system_prompt, discover_skills
 from tools import build_tools, execute_tool
 
 
-# ── MCP tool registry ─────────────────────────────────────────────────────────
-def build_mcp_tool_map(clients: dict[str, MCPHttpClient]) -> dict[str, MCPHttpClient]:
-    """Build a flat lookup: tool_name → MCPClient."""
-    return {
-        tool["name"]: client
-        for client in clients.values()
-        for tool in client.tools
-    }
+# ── Agent ──────────────────────────────────────────────────────────────────────
+class Agent:
+    """Thin wrapper that holds shared state so callers only pass user input."""
+
+    def __init__(self):
+        # Phase 1a: Discover skills
+        self.skills = discover_skills(SKILLS_DIR)
+        print(f"✓ Discovered {len(self.skills)} skill(s): {', '.join(self.skills.keys())}")
+
+        # Phase 1b: Start MCP servers (if enabled)
+        if ENABLE_MCP:
+            print("Starting MCP servers...")
+            self.mcp_clients = start_mcp_servers()
+            self.mcp_tool_map = build_mcp_tool_map(self.mcp_clients)
+        else:
+            print("MCP disabled (ENABLE_MCP=false)")
+            self.mcp_clients = {}
+            self.mcp_tool_map = {}
+
+        total_mcp_tools = sum(len(c.tools) for c in self.mcp_clients.values())
+        print(f"  Model: {MODEL} via {OLLAMA_URL}")
+        print(f"  {len(self.skills)} skill(s) + {total_mcp_tools} MCP tool(s) ready.")
 
 
-# ── Agent Loop (single turn, stateless) ───────────────────────────────────────
-def agent_turn(user_input: str, skills: dict,
-               mcp_clients: dict[str, MCPHttpClient],
-               mcp_tool_map: dict[str, MCPHttpClient]) -> str:
-    tools = build_tools(skills, mcp_clients)
-    messages = [
-        {"role": "system", "content": build_system_prompt(skills)},
-        {"role": "user", "content": user_input},
-    ]
+    def turn(self, user_input: str) -> str:
+        """Run one agent turn: send user input, handle tool calls, return final answer."""
+        # does build_tools really need skills as parameter?
+        tools = build_tools(self.skills, self.mcp_clients)
+        messages = [
+            {"role": "system", "content": build_system_prompt(self.skills)},
+            {"role": "user", "content": user_input},
+        ]
 
-    for _ in range(10):  # safety cap
-        msg = ollama_chat(messages, tools)
+        for _ in range(10):  # safety cap
+            msg = ollama_chat(messages, tools)
 
-        # Phase 2: LLM wants to call a tool
-        if msg.get("tool_calls"):
-            messages.append(msg)
-            for call in msg["tool_calls"]:
-                fn = call["function"]
-                tool_name = fn["name"]
-                tool_args = fn["arguments"]
-                if isinstance(tool_args, str):
-                    tool_args = json.loads(tool_args)
+            # Phase 2: LLM wants to call a tool
+            if msg.get("tool_calls"):
+                messages.append(msg)
+                for call in msg["tool_calls"]:
+                    fn = call["function"]
+                    tool_name = fn["name"]
+                    tool_args = fn["arguments"]
+                    if isinstance(tool_args, str):
+                        tool_args = json.loads(tool_args)
 
-                print(f"  🔧 {tool_name}({json.dumps(tool_args)})")
-                result = execute_tool(tool_name, tool_args, skills, mcp_tool_map)
+                    print(f"  🔧 {tool_name}({json.dumps(tool_args)})")
+                    result = execute_tool(
+                        tool_name, tool_args, self.skills, self.mcp_tool_map,
+                    )
 
-                messages.append({
-                    "role": "tool",
-                    "content": result,
-                })
-            continue
+                    messages.append({
+                        "role": "tool",
+                        "content": result,
+                    })
+                continue
 
-        # Final text response
-        return msg.get("content", "(empty response)")
+            # Final text response
+            return msg.get("content", "(empty response)")
 
-    return "(agent hit max iterations)"
+        return "(agent hit max iterations)"
+
+    def shutdown(self):
+        for c in self.mcp_clients.values():
+            c.shutdown()
 
 
 # ── CLI REPL ──────────────────────────────────────────────────────────────────
@@ -77,23 +96,7 @@ def main():
     for module in ("mcp_client", "tools", "llm", "skills"):
         logging.getLogger(module).setLevel(logging.DEBUG)
 
-    # Phase 1a: Discover skills
-    skills = discover_skills(SKILLS_DIR)
-    print(f"✓ Discovered {len(skills)} skill(s): {', '.join(skills.keys())}")
-
-    # Phase 1b: Start MCP servers and discover their tools
-    if ENABLE_MCP:
-        print("Starting MCP servers...")
-        mcp_clients = start_mcp_servers()
-        mcp_tool_map = build_mcp_tool_map(mcp_clients)
-    else:
-        print("MCP disabled (ENABLE_MCP=false)")
-        mcp_clients = {}
-        mcp_tool_map = {}
-
-    total_mcp_tools = sum(len(c.tools) for c in mcp_clients.values())
-    print(f"  Model: {MODEL} via {OLLAMA_URL}")
-    print(f"  {len(skills)} skill(s) + {total_mcp_tools} MCP tool(s) ready.")
+    agent = Agent()
     print("  Type 'quit' to exit.\n")
 
     try:
@@ -108,11 +111,10 @@ def main():
             if not user_input:
                 continue
 
-            answer = agent_turn(user_input, skills, mcp_clients, mcp_tool_map)
+            answer = agent.turn(user_input)
             print(f"\nAssistant: {answer}\n")
     finally:
-        for c in mcp_clients.values():
-            c.shutdown()
+        agent.shutdown()
 
 
 if __name__ == "__main__":

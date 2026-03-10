@@ -103,6 +103,15 @@ class MCPHttpClient:
         self._http.close()
 
 
+def build_mcp_tool_map(clients: dict[str, MCPHttpClient]) -> dict[str, MCPHttpClient]:
+    """Build a flat lookup: tool_name → MCPClient."""
+    return {
+        tool["name"]: client
+        for client in clients.values()
+        for tool in client.tools
+    }
+
+
 def start_mcp_servers() -> dict[str, MCPHttpClient]:
     """Start all configured MCP servers and discover their tools."""
     clients: dict[str, MCPHttpClient] = {}
