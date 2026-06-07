@@ -77,21 +77,22 @@ class Agent:
                     tool_args = fn["arguments"]
                     if isinstance(tool_args, str):
                         tool_args = json.loads(tool_args)
-                    
-                    result, activated_server = execute_tool(
+
+                    result = execute_tool(
                         tool_name, tool_args, self.skills, self.mcp_clients,
+                        active_servers,
                     )
-
-                    # If a server was activated, rebuild tools to include its schemas
-                    if activated_server:
-                        active_servers.add(activated_server)
-                        tools = build_tools(self.skills, self.mcp_clients, active_servers)
-                        print(f"  ↻ Rebuilt tool list ({len(tools)} tools now available)")
-
                     messages.append({
                         "role": "tool",
                         "content": result,
                     })
+
+                # Activation grows active_servers in place; refresh the exposed
+                # tools so a newly activated server's schemas reach the next call.
+                prev = len(tools)
+                tools = build_tools(self.skills, self.mcp_clients, active_servers)
+                if len(tools) != prev:
+                    print(f"  ↻ Rebuilt tool list ({len(tools)} tools now available)")
                 continue
 
             # Final text response

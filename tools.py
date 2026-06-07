@@ -74,10 +74,14 @@ def build_tools(skills: dict, mcp_clients: dict[str, MCPHttpClient],
 
 # ── Dispatcher ────────────────────────────────────────────────────────────
 def execute_tool(name: str, arguments: dict, skills: dict,
-                 mcp_clients: dict[str, MCPHttpClient]) -> tuple[str, str | None]:
-    """Execute a tool. Returns (result_text, activated_server_name | None)."""
+                 mcp_clients: dict[str, MCPHttpClient],
+                 active_servers: set[str]) -> str:
+    """Execute a tool and return its result text.
+
+    Activating an MCP server is recorded by mutating `active_servers`
+    (see handle_activate_capability), not signalled through the return value."""
     if name == "activate_capability":
-        return handle_activate_capability(arguments, skills, mcp_clients)
+        return handle_activate_capability(arguments, skills, mcp_clients, active_servers)
     if name == "execute_command":
         return handle_execute_command(arguments)
     # MCP tools are namespaced "<server>__<tool>"; split to route to the owning
@@ -87,35 +91,37 @@ def execute_tool(name: str, arguments: dict, skills: dict,
         client = mcp_clients.get(server_name)
         if client is not None and tool_name in client.tools_by_name:
             return handle_mcp_tool(client, tool_name, arguments)
-    return (f"Error: unknown tool '{name}'", None)
+    return f"Error: unknown tool '{name}'"
 
 # ── Tool Handlers ─────────────────────────────────────────────────────
 def handle_activate_capability(arguments: dict, skills: dict,
-                                mcp_clients: dict[str, MCPHttpClient]) -> tuple[str, str | None]:
+                                mcp_clients: dict[str, MCPHttpClient],
+                                active_servers: set[str]) -> str:
     name = arguments.get("name", "")
-    
+
     # Try skill first
     if name in skills:
         skill = skills[name]
         content = Path(skill["skill_md"]).read_text()
-        return (f"[Skill directory: {skill['dir']}]\n\n{content}", None)
-    
-    # Try MCP server
+        return f"[Skill directory: {skill['dir']}]\n\n{content}"
+
+    # Try MCP server: mark it active so build_tools exposes its tools next round
     if name in mcp_clients:
+        active_servers.add(name)
         client = mcp_clients[name]
         tool_names = [t["name"] for t in client.tools]
         msg = f"Activated '{name}' server. {len(tool_names)} tools now available: {', '.join(tool_names[:10])}"
         if len(tool_names) > 10:
             msg += f" (and {len(tool_names) - 10} more)"
-        return (msg, name)  # return server name so caller can rebuild tools
-    
-    return (f"Error: capability '{name}' not found.", None)
+        return msg
+
+    return f"Error: capability '{name}' not found."
 
 
-def handle_execute_command(arguments: dict) -> tuple[str, None]:
+def handle_execute_command(arguments: dict) -> str:
     cmd = arguments.get("command", "")
     if not cmd:
-        return ("Error: empty command.", None)
+        return "Error: empty command."
     print(f"  ⚙ Running: {cmd}")
     try:
         result = subprocess.run(
@@ -126,15 +132,14 @@ def handle_execute_command(arguments: dict) -> tuple[str, None]:
             out += f"\nSTDERR: {result.stderr.strip()}"
         if result.returncode != 0:
             out += f"\n(exit code {result.returncode})"
-        return (out or "(no output)", None)
+        return out or "(no output)"
     except subprocess.TimeoutExpired:
-        return ("Error: command timed out (30s).", None)
+        return "Error: command timed out (30s)."
 
 
-def handle_mcp_tool(client: MCPHttpClient, name: str,
-                    arguments: dict) -> tuple[str, None]:
+def handle_mcp_tool(client: MCPHttpClient, name: str, arguments: dict) -> str:
     print(f"  🌐 MCP → {name}")
-    return (client.call_tool(name, arguments), None)
+    return client.call_tool(name, arguments)
 
 
 
