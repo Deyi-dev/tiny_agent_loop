@@ -1,20 +1,18 @@
 import json
-import logging
 
 import httpx
 
 from config import MCP_SERVER_CONFIGS
-
-logger = logging.getLogger(__name__)
 
 
 # ── MCP Client (Streamable HTTP) ──────────────────────────────────────────────
 class MCPHttpClient:
     """MCP client — Streamable HTTP transport (JSON-RPC over HTTP POST)."""
 
-    def __init__(self, name: str, url: str, headers: dict[str, str] | None = None):
+    def __init__(self, name: str, url: str, description: str = "", headers: dict[str, str] | None = None):
         self.name = name
         self.url = url
+        self.description = description
         self._headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -24,6 +22,7 @@ class MCPHttpClient:
         self._req_id = 0
         self._session_id: str | None = None
         self.tools: list[dict] = []
+        self.tools_by_name: dict[str, dict] = {}
         self._http = httpx.Client(timeout=60.0, http2=True)
 
     def _send(self, method: str, params: dict = None) -> dict | None:
@@ -43,10 +42,6 @@ class MCPHttpClient:
         # Track session
         if "mcp-session-id" in resp.headers:
             self._session_id = resp.headers["mcp-session-id"]
-        logger.debug("%s — status=%s session=%s content-type=%s",
-                     method, resp.status_code, self._session_id,
-                     resp.headers.get("content-type", ""))
-        logger.debug("raw body (first 500): %s", resp.text[:500])
 
         content_type = resp.headers.get("content-type", "")
         if "text/event-stream" in content_type:
@@ -78,17 +73,16 @@ class MCPHttpClient:
         return None
 
     def initialize(self):
-        init_resp = self._send("initialize", {
+        self._send("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
             "clientInfo": {"name": "cscai-agent", "version": "1.0"},
         })
-        logger.debug("initialize response: %s", json.dumps(init_resp, indent=2)[:500])
         self._notify("notifications/initialized")
         resp = self._send("tools/list")
-        logger.debug("tools/list response: %s", json.dumps(resp, indent=2)[:500])
         if resp and "result" in resp:
             self.tools = resp["result"].get("tools", [])
+            self.tools_by_name = {t["name"]: t for t in self.tools}
 
     def call_tool(self, tool_name: str, arguments: dict) -> str:
         resp = self._send("tools/call", {"name": tool_name, "arguments": arguments})
@@ -103,21 +97,17 @@ class MCPHttpClient:
         self._http.close()
 
 
-def build_mcp_tool_map(clients: dict[str, MCPHttpClient]) -> dict[str, MCPHttpClient]:
-    """Build a flat lookup: tool_name → MCPClient."""
-    return {
-        tool["name"]: client
-        for client in clients.values()
-        for tool in client.tools
-    }
-
-
 def start_mcp_servers() -> dict[str, MCPHttpClient]:
     """Start all configured MCP servers and discover their tools."""
     clients: dict[str, MCPHttpClient] = {}
     for name, config in MCP_SERVER_CONFIGS.items():
         try:
-            client = MCPHttpClient(name, config["url"], headers=config.get("headers"))
+            client = MCPHttpClient(
+                name,
+                config["url"],
+                description=config.get("description", ""),
+                headers=config.get("headers"),
+            )
             client.initialize()
             clients[name] = client
             print(f"  ✓ MCP server '{name}': {len(client.tools)} tool(s)")

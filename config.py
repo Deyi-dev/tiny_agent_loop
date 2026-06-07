@@ -1,4 +1,3 @@
-import base64
 import os
 from pathlib import Path
 
@@ -9,25 +8,14 @@ load_dotenv(Path(__file__).parent / ".env")
 # ── Paths & model ─────────────────────────────────────────────────────────────
 SKILLS_DIR = Path(__file__).parent / "skills"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-MODEL = os.environ.get("MODEL", "qwen3")
-
-# ── Atlassian / Confluence ────────────────────────────────────────────────────
-ATLASSIAN_CLOUD_ID = "cscorp.atlassian.net"
-
-_confluence_email = os.environ.get("CONFLUENCE_EMAIL", "")
-_confluence_token = os.environ.get("CONFLUENCE_API_TOKEN", "")
-_confluence_basic = (
-    base64.b64encode(f"{_confluence_email}:{_confluence_token}".encode()).decode()
-    if _confluence_email and _confluence_token else ""
-)
+MODEL = os.environ.get("MODEL", "qwen3:4b")
 
 # ── MCP server configs ────────────────────────────────────────────────────────
-ENABLE_MCP = os.environ.get("ENABLE_MCP", "true").lower() == "true"
-
+# Public, no-auth Streamable HTTP MCP servers — no personal API token required.
 MCP_SERVER_CONFIGS = {
-    "confluence": {
+    "weather": {
+        "description": "Weather: US forecasts by lat/lon (get_forecast) and active weather alerts by state (get_alerts), via the National Weather Service",
         "transport": "http",
-        "url": "https://mcp.atlassian.com/v1/mcp",
-        "headers": {"Authorization": f"Basic {_confluence_basic}"},
+        "url": "https://getgather-weather.fly.dev/mcp",
     },
 }

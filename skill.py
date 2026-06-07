@@ -34,24 +34,3 @@ def discover_skills(skills_dir: Path) -> dict:
             "skill_md": str(skill_md.resolve()),
         }
     return skills
-
-
-def build_system_prompt(skills: dict) -> str:
-    listing = "\n".join(
-        f"- {s['name']}: {s['description']}" for s in skills.values()
-    )
-    return f"""You are a helpful assistant with access to skills.
-
-## Available Skills
-{listing}
-
-## How to use skills
-1. When a user request matches a skill, call read_skill FIRST to load the full instructions.
-2. Follow the instructions in the SKILL.md (use the skill directory path to locate scripts).
-3. Use execute_command to run any scripts the skill requires.
-4. Return the result to the user.
-
-IMPORTANT: Never guess how a skill works. Always read_skill first.
-
-## Atlassian MCP Tools
-For any Atlassian tool requiring a cloudId, use: cscorp.atlassian.net"""

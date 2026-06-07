@@ -1,33 +1,33 @@
 import subprocess
 from pathlib import Path
 
-from config import ATLASSIAN_CLOUD_ID
 from mcp_client import MCPHttpClient
 
 
 # ── Tool Definitions (Ollama native format) ───────────────────────────────────
-def build_tools(skills: dict, mcp_clients: dict[str, MCPHttpClient]) -> list:
-    skill_names = list(skills.keys())
+def build_tools(skills: dict, mcp_clients: dict[str, MCPHttpClient],
+                active_servers: set[str]) -> list:
+    capability_names = list(skills.keys()) + list(mcp_clients.keys())
     tools = [
         {
             "type": "function",
             "function": {
-                "name": "read_skill",
+                "name": "activate_capability",
                 "description": (
-                    "Read the full SKILL.md to learn how to use a skill. "
-                    "You MUST call this before using any skill. "
-                    f"Available skills: {', '.join(skill_names)}"
+                    "Activate a skill or MCP server to access its tools. "
+                    "You MUST call this before using any capability. "
+                    f"Available: {', '.join(capability_names)}"
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "skill_name": {
+                        "name": {
                             "type": "string",
-                            "description": "Name of the skill to read.",
-                            "enum": skill_names,
+                            "description": "Name of the capability to activate.",
+                            "enum": capability_names,
                         }
                     },
-                    "required": ["skill_name"],
+                    "required": ["name"],
                 },
             },
         },
@@ -53,13 +53,17 @@ def build_tools(skills: dict, mcp_clients: dict[str, MCPHttpClient]) -> list:
         },
     ]
 
-    # Add MCP tools (converted from MCP inputSchema → Ollama function format)
-    for client in mcp_clients.values():
+    # Add MCP tools only for activated servers, namespaced as "<server>__<tool>"
+    # so the host can route a call back to the owning client by splitting the name.
+    for server_name in active_servers:
+        client = mcp_clients.get(server_name)
+        if client is None:
+            continue
         for mcp_tool in client.tools:
             tools.append({
                 "type": "function",
                 "function": {
-                    "name": mcp_tool["name"],
+                    "name": f"{server_name}__{mcp_tool['name']}",
                     "description": mcp_tool.get("description", ""),
                     "parameters": mcp_tool.get("inputSchema", {"type": "object", "properties": {}}),
                 },
@@ -68,20 +72,50 @@ def build_tools(skills: dict, mcp_clients: dict[str, MCPHttpClient]) -> list:
     return tools
 
 
-# ── Tool Handlers ─────────────────────────────────────────────────────────────
-def handle_read_skill(arguments: dict, skills: dict) -> str:
-    skill_name = arguments.get("skill_name", "")
-    if skill_name not in skills:
-        return f"Error: skill '{skill_name}' not found."
-    skill = skills[skill_name]
-    content = Path(skill["skill_md"]).read_text()
-    return f"[Skill directory: {skill['dir']}]\n\n{content}"
+# ── Dispatcher ────────────────────────────────────────────────────────────
+def execute_tool(name: str, arguments: dict, skills: dict,
+                 mcp_clients: dict[str, MCPHttpClient]) -> tuple[str, str | None]:
+    """Execute a tool. Returns (result_text, activated_server_name | None)."""
+    if name == "activate_capability":
+        return handle_activate_capability(arguments, skills, mcp_clients)
+    if name == "execute_command":
+        return handle_execute_command(arguments)
+    # MCP tools are namespaced "<server>__<tool>"; split to route to the owning
+    # client, then call the server with the original (un-prefixed) tool name.
+    if "__" in name:
+        server_name, _, tool_name = name.partition("__")
+        client = mcp_clients.get(server_name)
+        if client is not None and tool_name in client.tools_by_name:
+            return handle_mcp_tool(client, tool_name, arguments)
+    return (f"Error: unknown tool '{name}'", None)
+
+# ── Tool Handlers ─────────────────────────────────────────────────────
+def handle_activate_capability(arguments: dict, skills: dict,
+                                mcp_clients: dict[str, MCPHttpClient]) -> tuple[str, str | None]:
+    name = arguments.get("name", "")
+    
+    # Try skill first
+    if name in skills:
+        skill = skills[name]
+        content = Path(skill["skill_md"]).read_text()
+        return (f"[Skill directory: {skill['dir']}]\n\n{content}", None)
+    
+    # Try MCP server
+    if name in mcp_clients:
+        client = mcp_clients[name]
+        tool_names = [t["name"] for t in client.tools]
+        msg = f"Activated '{name}' server. {len(tool_names)} tools now available: {', '.join(tool_names[:10])}"
+        if len(tool_names) > 10:
+            msg += f" (and {len(tool_names) - 10} more)"
+        return (msg, name)  # return server name so caller can rebuild tools
+    
+    return (f"Error: capability '{name}' not found.", None)
 
 
-def handle_execute_command(arguments: dict) -> str:
+def handle_execute_command(arguments: dict) -> tuple[str, None]:
     cmd = arguments.get("command", "")
     if not cmd:
-        return "Error: empty command."
+        return ("Error: empty command.", None)
     print(f"  ⚙ Running: {cmd}")
     try:
         result = subprocess.run(
@@ -92,27 +126,15 @@ def handle_execute_command(arguments: dict) -> str:
             out += f"\nSTDERR: {result.stderr.strip()}"
         if result.returncode != 0:
             out += f"\n(exit code {result.returncode})"
-        return out or "(no output)"
+        return (out or "(no output)", None)
     except subprocess.TimeoutExpired:
-        return "Error: command timed out (30s)."
+        return ("Error: command timed out (30s).", None)
 
 
-def handle_mcp_tool(name: str, arguments: dict,
-                    mcp_tool_map: dict[str, MCPHttpClient]) -> str:
-    # Auto-inject Atlassian cloudId if the tool expects it
-    if "cloudId" in arguments:
-        arguments["cloudId"] = ATLASSIAN_CLOUD_ID
+def handle_mcp_tool(client: MCPHttpClient, name: str,
+                    arguments: dict) -> tuple[str, None]:
     print(f"  🌐 MCP → {name}")
-    return mcp_tool_map[name].call_tool(name, arguments)
+    return (client.call_tool(name, arguments), None)
 
 
-# ── Dispatcher ────────────────────────────────────────────────────────────────
-def execute_tool(name: str, arguments: dict, skills: dict,
-                 mcp_tool_map: dict[str, MCPHttpClient]) -> str:
-    if name == "read_skill":
-        return handle_read_skill(arguments, skills)
-    if name == "execute_command":
-        return handle_execute_command(arguments)
-    if name in mcp_tool_map:
-        return handle_mcp_tool(name, arguments, mcp_tool_map)
-    return f"Error: unknown tool '{name}'"
+

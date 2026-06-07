@@ -1,22 +1,46 @@
 #!/usr/bin/env python3
 """
-CSCAI Agent — Ollama native API + own skill framework
+Tiny Agent Loop — Ollama native API + own skill framework
 
-Architecture (spirit of skills):
-  Phase 1 (Discovery) — At startup, scan skills/*/SKILL.md frontmatter.
-                         Inject name + description into system prompt.
-  Phase 2 (Invocation) — LLM calls read_skill → gets full SKILL.md content.
-                         LLM reads instructions, then calls execute_command.
 """
 
 import json
-import logging
+import sys
 
-from config import ENABLE_MCP, MODEL, OLLAMA_URL, SKILLS_DIR
+from config import MODEL, OLLAMA_URL, SKILLS_DIR
 from llm import ollama_chat
-from mcp_client import MCPHttpClient, build_mcp_tool_map, start_mcp_servers
-from skills import build_system_prompt, discover_skills
+from mcp_client import start_mcp_servers
+from skill import discover_skills
 from tools import build_tools, execute_tool
+
+
+# ── System prompt ─────────────────────────────────────────────────────────────
+def build_system_prompt(skills: dict, mcp_clients: dict) -> str:
+    skill_listing = "\n".join(
+        f"- {s['name']}: {s['description']}" for s in skills.values()
+    )
+    server_listing = "\n".join(
+        f"- {name}: {client.description}"
+        for name, client in mcp_clients.items()
+    ) if mcp_clients else "(none)"
+
+    return f"""You are a helpful assistant with access to capabilities.
+
+## Available Capabilities
+Skills:
+{skill_listing}
+
+Servers:
+{server_listing}
+
+## How to use capabilities
+1. When a user request matches a capability, call activate_capability FIRST.
+2. For skills: you'll receive the full instructions. Follow them (use the skill directory path to locate scripts).
+3. For servers: the server's tools will become available. Use them to complete the request.
+4. Use execute_command to run any scripts a skill requires.
+5. Return the result to the user.
+
+IMPORTANT: Never guess how a capability works. Always activate_capability first."""
 
 
 # ── Agent ──────────────────────────────────────────────────────────────────────
@@ -26,18 +50,7 @@ class Agent:
     def __init__(self):
         # Phase 1a: Discover skills
         self.skills = discover_skills(SKILLS_DIR)
-        print(f"✓ Discovered {len(self.skills)} skill(s): {', '.join(self.skills.keys())}")
-
-        # Phase 1b: Start MCP servers (if enabled)
-        if ENABLE_MCP:
-            print("Starting MCP servers...")
-            self.mcp_clients = start_mcp_servers()
-            self.mcp_tool_map = build_mcp_tool_map(self.mcp_clients)
-        else:
-            print("MCP disabled (ENABLE_MCP=false)")
-            self.mcp_clients = {}
-            self.mcp_tool_map = {}
-
+        self.mcp_clients = start_mcp_servers()
         total_mcp_tools = sum(len(c.tools) for c in self.mcp_clients.values())
         print(f"  Model: {MODEL} via {OLLAMA_URL}")
         print(f"  {len(self.skills)} skill(s) + {total_mcp_tools} MCP tool(s) ready.")
@@ -45,10 +58,10 @@ class Agent:
 
     def turn(self, user_input: str) -> str:
         """Run one agent turn: send user input, handle tool calls, return final answer."""
-        # does build_tools really need skills as parameter?
-        tools = build_tools(self.skills, self.mcp_clients)
+        active_servers: set[str] = set()  # track which MCP servers are activated this turn
+        tools = build_tools(self.skills, self.mcp_clients, active_servers)
         messages = [
-            {"role": "system", "content": build_system_prompt(self.skills)},
+            {"role": "system", "content": build_system_prompt(self.skills, self.mcp_clients)},
             {"role": "user", "content": user_input},
         ]
 
@@ -64,11 +77,16 @@ class Agent:
                     tool_args = fn["arguments"]
                     if isinstance(tool_args, str):
                         tool_args = json.loads(tool_args)
-
-                    print(f"  🔧 {tool_name}({json.dumps(tool_args)})")
-                    result = execute_tool(
-                        tool_name, tool_args, self.skills, self.mcp_tool_map,
+                    
+                    result, activated_server = execute_tool(
+                        tool_name, tool_args, self.skills, self.mcp_clients,
                     )
+
+                    # If a server was activated, rebuild tools to include its schemas
+                    if activated_server:
+                        active_servers.add(activated_server)
+                        tools = build_tools(self.skills, self.mcp_clients, active_servers)
+                        print(f"  ↻ Rebuilt tool list ({len(tools)} tools now available)")
 
                     messages.append({
                         "role": "tool",
@@ -88,13 +106,8 @@ class Agent:
 
 # ── CLI REPL ──────────────────────────────────────────────────────────────────
 def main():
-    logging.basicConfig(
-        level=logging.WARNING,
-        format="%(levelname)s %(name)s: %(message)s",
-    )
-    # Only enable debug for our own modules, not httpcore/httpx
-    for module in ("mcp_client", "tools", "llm", "skills"):
-        logging.getLogger(module).setLevel(logging.DEBUG)
+    # Windows consoles default to cp1252 — force UTF-8 so emoji output doesn't crash.
+    sys.stdout.reconfigure(encoding="utf-8")
 
     agent = Agent()
     print("  Type 'quit' to exit.\n")
