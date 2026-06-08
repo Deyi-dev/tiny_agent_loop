@@ -7,6 +7,7 @@ Tiny Agent Loop — Ollama native API + own skill framework
 import json
 import sys
 
+from capability import Capability
 from config import MODEL, OLLAMA_URL, SKILLS_DIR
 from llm import ollama_chat
 from mcp_client import start_mcp_servers
@@ -15,23 +16,20 @@ from tools import build_tools, execute_tool
 
 
 # ── System prompt ─────────────────────────────────────────────────────────────
-def build_system_prompt(skills: dict, mcp_clients: dict) -> str:
-    skill_listing = "\n".join(
-        f"- {s['name']}: {s['description']}" for s in skills.values()
-    )
-    server_listing = "\n".join(
-        f"- {name}: {client.description}"
-        for name, client in mcp_clients.items()
-    ) if mcp_clients else "(none)"
+def build_system_prompt(capabilities: dict[str, Capability]) -> str:
+    def listing(kind: str) -> str:
+        items = [f"- {c.name}: {c.description}"
+                 for c in capabilities.values() if c.kind == kind]
+        return "\n".join(items) if items else "(none)"
 
     return f"""You are a helpful assistant with access to capabilities.
 
 ## Available Capabilities
 Skills:
-{skill_listing}
+{listing("skill")}
 
 Servers:
-{server_listing}
+{listing("server")}
 
 ## How to use capabilities
 1. When a user request matches a capability, call activate_capability FIRST.
@@ -48,20 +46,32 @@ class Agent:
     """Thin wrapper that holds shared state so callers only pass user input."""
 
     def __init__(self):
-        # Phase 1a: Discover skills
-        self.skills = discover_skills(SKILLS_DIR)
-        self.mcp_clients = start_mcp_servers()
-        total_mcp_tools = sum(len(c.tools) for c in self.mcp_clients.values())
+        # Build one registry from both sources. A duplicate name (a skill and an
+        # MCP server sharing a name) is impossible to resolve, so reject it here.
+        self.capabilities: dict[str, Capability] = {}
+        for cap in (*discover_skills(SKILLS_DIR).values(), *start_mcp_servers().values()):
+            if cap.name in self.capabilities:
+                raise ValueError(
+                    f"Duplicate capability name '{cap.name}': a skill and an MCP "
+                    f"server cannot share a name."
+                )
+            self.capabilities[cap.name] = cap
+
+        n_skills = sum(c.kind == "skill" for c in self.capabilities.values())
+        n_mcp_tools = sum(len(c.tools) for c in self.capabilities.values()
+                          if c.kind == "server")
         print(f"  Model: {MODEL} via {OLLAMA_URL}")
-        print(f"  {len(self.skills)} skill(s) + {total_mcp_tools} MCP tool(s) ready.")
+        print(f"  {n_skills} skill(s) + {n_mcp_tools} MCP tool(s) ready.")
 
 
     def turn(self, user_input: str) -> str:
         """Run one agent turn: send user input, handle tool calls, return final answer."""
-        active_servers: set[str] = set()  # track which MCP servers are activated this turn
-        tools = build_tools(self.skills, self.mcp_clients, active_servers)
+        # Activation is per-turn: each turn starts with nothing active.
+        for cap in self.capabilities.values():
+            cap.reset()
+        tools = build_tools(self.capabilities)
         messages = [
-            {"role": "system", "content": build_system_prompt(self.skills, self.mcp_clients)},
+            {"role": "system", "content": build_system_prompt(self.capabilities)},
             {"role": "user", "content": user_input},
         ]
 
@@ -78,19 +88,16 @@ class Agent:
                     if isinstance(tool_args, str):
                         tool_args = json.loads(tool_args)
 
-                    result = execute_tool(
-                        tool_name, tool_args, self.skills, self.mcp_clients,
-                        active_servers,
-                    )
+                    result = execute_tool(tool_name, tool_args, self.capabilities)
                     messages.append({
                         "role": "tool",
                         "content": result,
                     })
 
-                # Activation grows active_servers in place; refresh the exposed
-                # tools so a newly activated server's schemas reach the next call.
+                # A capability may have activated itself this batch; refresh the
+                # exposed tools so its schemas reach the next call.
                 prev = len(tools)
-                tools = build_tools(self.skills, self.mcp_clients, active_servers)
+                tools = build_tools(self.capabilities)
                 if len(tools) != prev:
                     print(f"  ↻ Rebuilt tool list ({len(tools)} tools now available)")
                 continue
@@ -101,8 +108,8 @@ class Agent:
         return "(agent hit max iterations)"
 
     def shutdown(self):
-        for c in self.mcp_clients.values():
-            c.shutdown()
+        for cap in self.capabilities.values():
+            cap.shutdown()
 
 
 # ── CLI REPL ──────────────────────────────────────────────────────────────────

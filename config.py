@@ -13,9 +13,9 @@ MODEL = os.environ.get("MODEL", "qwen3:4b")
 # ── MCP server configs ────────────────────────────────────────────────────────
 # Public, no-auth Streamable HTTP MCP servers — no personal API token required.
 MCP_SERVER_CONFIGS = {
-    "weather": {
-        "description": "Weather: US forecasts by lat/lon (get_forecast) and active weather alerts by state (get_alerts), via the National Weather Service",
+    "deepwiki": {
+        "description": "DeepWiki: ask questions about any public GitHub repo (ask_question), or read its auto-generated wiki structure/contents (read_wiki_structure, read_wiki_contents). Use for questions about how a GitHub project works.",
         "transport": "http",
-        "url": "https://getgather-weather.fly.dev/mcp",
+        "url": "https://mcp.deepwiki.com/mcp",
     },
 }

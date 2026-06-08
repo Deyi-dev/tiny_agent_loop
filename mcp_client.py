@@ -2,12 +2,17 @@ import json
 
 import httpx
 
+from capability import Capability
 from config import MCP_SERVER_CONFIGS
 
 
 # ── MCP Client (Streamable HTTP) ──────────────────────────────────────────────
-class MCPHttpClient:
-    """MCP client — Streamable HTTP transport (JSON-RPC over HTTP POST)."""
+class MCPHttpClient(Capability):
+    """An MCP server as a Capability — Streamable HTTP transport (JSON-RPC over
+    HTTP POST). Holds the client connection to one server and presents it to the
+    agent: activating it exposes the server's tools, namespaced "<server>__<tool>"."""
+
+    kind = "server"
 
     def __init__(self, name: str, url: str, description: str = "", headers: dict[str, str] | None = None):
         self.name = name
@@ -23,6 +28,7 @@ class MCPHttpClient:
         self._session_id: str | None = None
         self.tools: list[dict] = []
         self.tools_by_name: dict[str, dict] = {}
+        self.active = False  # per-turn: set by activate(), cleared by reset()
         self._http = httpx.Client(timeout=60.0, http2=True)
 
     def _send(self, method: str, params: dict = None) -> dict | None:
@@ -92,6 +98,35 @@ class MCPHttpClient:
             return f"Error: {resp['error'].get('message', 'unknown')}"
         content = resp.get("result", {}).get("content", [])
         return "\n".join(c.get("text", "") for c in content)
+
+    # ── Capability interface ──────────────────────────────────────────────────
+    def activate(self) -> str:
+        self.active = True
+        names = [t["name"] for t in self.tools]
+        msg = f"Activated '{self.name}' server. {len(names)} tools now available: {', '.join(names[:10])}"
+        if len(names) > 10:
+            msg += f" (and {len(names) - 10} more)"
+        return msg
+
+    def tool_schemas(self) -> list[dict]:
+        """Expose this server's tools once active, namespaced "<server>__<tool>"
+        so the dispatcher can route a call back here by splitting the name."""
+        if not self.active:
+            return []
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": f"{self.name}__{t['name']}",
+                    "description": t.get("description", ""),
+                    "parameters": t.get("inputSchema", {"type": "object", "properties": {}}),
+                },
+            }
+            for t in self.tools
+        ]
+
+    def reset(self) -> None:
+        self.active = False
 
     def shutdown(self):
         self._http.close()
