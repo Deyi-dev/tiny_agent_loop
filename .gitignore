@@ -10,3 +10,16 @@ wheels/
 .venv
 
 .env
+
+# Local-only notes
+note.md
+PATTERNS.md
+
+# Editor / IDE
+.vscode/
+.idea/
+
+# OS junk
+.DS_Store
+Thumbs.db
+Desktop.ini
